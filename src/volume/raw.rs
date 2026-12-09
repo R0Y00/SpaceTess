@@ -254,7 +254,7 @@ impl Drop for AlignedBuffer {
     }
 }
 
-fn ranges(mut records: Vec<u64>) -> Vec<FILE_REFERENCE_RANGE> {
+pub(super) fn ranges(mut records: Vec<u64>) -> Vec<FILE_REFERENCE_RANGE> {
     records.sort_unstable();
     let mut ranges: Vec<FILE_REFERENCE_RANGE> = Vec::new();
     for number in records {
@@ -274,9 +274,20 @@ fn ranges(mut records: Vec<u64>) -> Vec<FILE_REFERENCE_RANGE> {
 
 pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
     let root = checked_root(path)?;
-    let volume = open_volume(&root)?;
+    let (layout, workers) = scan_records(&root, requested, false)?;
+    let mut index = Index::new(root, "ntfs-mft");
+    index.workers = workers;
+    layout.finish(index)
+}
+
+pub(super) fn scan_records(
+    root: &Path,
+    requested: Option<usize>,
+    capture: bool,
+) -> io::Result<(Layout, usize)> {
+    let volume = open_volume(root)?;
     let geometry = volume_data(&volume)?;
-    let device = volume_device(&root)?;
+    let device = volume_device(root)?;
     let jobs = read_jobs(&device, &geometry)?;
     let parallel = automatic_workers(&volume);
     let workers = requested.unwrap_or(parallel.min(4)).min(jobs.len());
@@ -296,7 +307,10 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
             let (jobs, next) = (jobs.as_slice(), &next);
             readers.push(scope.spawn(move || -> io::Result<Partition> {
                 let mut buffer = AlignedBuffer::new()?;
-                let mut partition = Partition::default();
+                let mut partition = Partition {
+                    layout: Layout::capturing(capture),
+                    ..Partition::default()
+                };
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let bytes = &mut buffer.bytes()[..job.bytes];
                     if reader.seek_read(bytes, job.disk_offset)? != bytes.len() {
@@ -312,7 +326,12 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
                 Ok(partition)
             }));
         }
-        let mut combined = Partition::default();
+        let mut readers = readers.into_iter();
+        let mut combined = readers
+            .next()
+            .expect("at least one MFT reader")
+            .join()
+            .map_err(|_| io::Error::other("MFT scan worker panicked"))??;
         for reader in readers {
             let mut partial = reader
                 .join()
@@ -339,9 +358,9 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
         std::thread::scope(|scope| -> io::Result<()> {
             let mut threads = Vec::with_capacity(readers);
             for shard in ranges.chunks(ranges.len().div_ceil(readers)) {
-                let handle = open_volume(&root)?;
+                let handle = open_volume(root)?;
                 threads.push(scope.spawn(move || -> io::Result<Layout> {
-                    let mut layout = Layout::default();
+                    let mut layout = Layout::capturing(capture);
                     let mut buffer = buffer();
                     for pending in shard.chunks(2048) {
                         enumerate(&handle, pending, &mut buffer, &mut layout)?;
@@ -358,9 +377,7 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
             Ok(())
         })?;
     }
-    let mut index = Index::new(root, "ntfs-mft");
-    index.workers = workers;
-    combined.layout.finish(index)
+    Ok((combined.layout, workers))
 }
 
 #[cfg(test)]

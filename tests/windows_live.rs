@@ -3,6 +3,55 @@ use spacetess::{clean, volume};
 use std::{env, fs};
 
 #[test]
+#[ignore = "reads the workspace NTFS volume and its change journal from an elevated terminal"]
+fn persistent_index_refreshes_moved_deleted_and_resized_files() {
+    let base = fs::canonicalize(env::current_dir().unwrap().join("target")).unwrap();
+    let root = base.ancestors().last().unwrap();
+    let fixture = tempfile::tempdir_in(&base).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path = fixture.path();
+    let source = path.join("source");
+    let moved = path.join("moved");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("size");
+    fs::write(&file, vec![1; 8192]).unwrap();
+    fs::hard_link(&file, source.join("alias")).unwrap();
+    fs::write(source.join("gone"), [1; 200]).unwrap();
+
+    fn usage(
+        index: &spacetess::scan::Index,
+        path: &std::path::Path,
+    ) -> Option<spacetess::scan::Usage> {
+        index.directories.iter().enumerate().find_map(|(id, node)| {
+            (node.name == path.file_name().unwrap() && index.path(id) == path).then_some(node.usage)
+        })
+    }
+
+    let initial = volume::scan_with_snapshot(root, cache.path(), None).unwrap();
+    assert_eq!(usage(&initial, &source).unwrap().logical_bytes, 8392);
+    assert_eq!(usage(&initial, &source).unwrap().files, 2);
+    fs::rename(&source, &moved).unwrap();
+    fs::remove_file(moved.join("gone")).unwrap();
+    fs::write(moved.join("size"), vec![3; 32768]).unwrap();
+    fs::write(moved.join("added"), [5; 70]).unwrap();
+    fs::create_dir(moved.join("empty")).unwrap();
+
+    let refreshed = volume::scan_with_snapshot(root, cache.path(), None).unwrap();
+    assert_eq!(refreshed.backend, "ntfs-usn");
+    assert!(usage(&refreshed, &source).is_none());
+    let resized = usage(&refreshed, &moved).unwrap();
+    assert_eq!(resized.logical_bytes, 32838);
+    assert_eq!(resized.files, 2);
+    assert!(usage(&refreshed, &moved.join("empty")).is_some());
+    let reference = volume::scan_with_workers(root, 4).unwrap();
+    assert_eq!(Some(resized), usage(&reference, &moved));
+
+    let resumed = volume::scan_with_snapshot(root, cache.path(), None).unwrap();
+    assert_eq!(resumed.backend, "ntfs-usn");
+    assert_eq!(Some(resized), usage(&resumed, &moved));
+}
+
+#[test]
 #[ignore = "reads the full workspace NTFS volume from an elevated terminal"]
 fn volume_counts_resident_nonresident_and_hard_linked_data() {
     let base = fs::canonicalize(env::current_dir().unwrap().join("target")).unwrap();

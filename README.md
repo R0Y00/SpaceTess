@@ -8,6 +8,7 @@ Install the stable Rust MSVC toolchain and Visual Studio C++ Build Tools, then r
 
 ```powershell
 .\target\release\spacetess.exe scan D:\
+.\target\release\spacetess.exe scan D:\ --index "$env:LOCALAPPDATA\SpaceTess\indexes\D"
 .\target\release\spacetess.exe scan D:\Projects --workers 8
 .\target\release\spacetess.exe plan D:\ --min-days 14 --min-mib 32 --goal-mib 2048
 .\target\release\spacetess.exe clean D:\Projects\Example\target\debug\incremental
@@ -30,6 +31,12 @@ Install the stable Rust MSVC toolchain and Visual Studio C++ Build Tools, then r
 For automatic whole-volume scans, SpaceTess queries the device's seek penalty. Rotating and unknown devices use one sequential Windows layout iterator. Direct MFT scans default to at most four readers. Parallel layout enumeration scales with the MFT size and available CPUs, up to 16 readers. Readers take more work as they finish. Use `--workers 1` with the volume backend for sequential enumeration. If Windows does not support layout range filters, SpaceTess retries the full sequential iterator. The scan report includes the effective worker count. The direct reader uses the on-disk MFT. Recent writes that Windows has yet to persist can appear on the next scan.
 
 The index retains one node per directory and a bounded set of large files. Full paths are reconstructed from parent links. Directory totals are rolled up once. Both backends skip reparse points. NTFS metadata records, alternate streams and unreachable directory groups are outside the reported user-file totals. Concurrent changes can affect a live scan. Inspect warnings and error counts when comparing results.
+
+### Persistent NTFS index
+
+Pass `--index DIRECTORY` to `scan` or `plan` for an elevated scan of a local NTFS drive root. Use a separate index directory for each drive. The first run saves packed NTFS records and the journal position from the start of the scan. Later runs use the [NTFS change journal](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_read_usn_journal) to identify changed MFT slots and query Windows for just those records. SpaceTess saves the updates atomically and rebuilds directory totals and the large-file ranking from the saved records and updates. The report identifies a successful refresh as `ntfs-usn`.
+
+SpaceTess rebuilds the index when it cannot resume from a saved journal position, or when the overlay exceeds 100,000 changed MFT slots. With the journal unavailable, it runs a full scan without saving a new index. The index files contain local file and directory names. Place them in a directory accessible only to the intended account.
 
 ## Cleanup rules
 
@@ -100,6 +107,16 @@ Resolving resident attribute lists locally reduced the number of record ranges p
 | WizTree 4.34 (64-bit) | 8.302 | 8.220 | 8.299 | 8.299 |
 
 Skipping empty MFT blocks based on the allocation bitmap reduced reads on this volume by up to 250 MB in exploratory runs. The timed scans were slower with those read plans, so this build reads the original extents.
+
+The next comparison used the same D: SSD with about 3.59 million files and directories. SpaceTess reduced CPU work in NTFS name decoding, file-reference lookup and the parallel merge. Each row includes process startup, a cold whole-volume scan and report generation. The tools report different totals because they account for filesystem entries differently.
+
+| Tool | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| SpaceTess `cf96c6c` | 6.214 | 6.122 | 6.185 | 6.185 |
+| SpaceTess current, without a saved index | 6.083 | 6.074 | 6.100 | 6.083 |
+| WizTree 4.34 (64-bit) | 8.167 | 8.220 | 8.318 | 8.220 |
+
+The cold persistent-index test used the same D: volume and stored the 269 MB base index on a separate physical drive. File cache and standby pages were cleared before every run. The first build took 6.332 seconds. The next three runs without fixture changes took 0.413, 0.419 and 0.404 seconds. They read less than 1 MB from the scanned physical drive and about 269–272 MB from the index drive. In individual change-load runs, adding 1,000 small files took 0.412 seconds to refresh, adding a further 10,000 took 0.598 seconds, and deleting those 10,000 took 0.579 seconds. These refresh timings include reading the index and recomputing totals.
 
 ## License
 

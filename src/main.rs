@@ -46,6 +46,9 @@ enum Backend {
 #[derive(Args)]
 struct Source {
     path: PathBuf,
+    /// Store and refresh a persistent index for a local NTFS volume.
+    #[arg(long, value_name = "DIRECTORY", conflicts_with = "backend")]
+    index: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "auto")]
     backend: Backend,
     /// Enumeration workers (1-64). Use one with volume enumeration for a sequential scan.
@@ -56,6 +59,15 @@ struct Source {
 impl Source {
     fn index(&self) -> io::Result<scan::Index> {
         let root = scan::checked_root(&self.path)?;
+        if let Some(dir) = &self.index {
+            #[cfg(windows)]
+            return spacetess::volume::scan_with_snapshot(&root, dir, self.workers);
+            #[cfg(not(windows))]
+            return Err(io::Error::other(format!(
+                "An NTFS index requires Windows ({})",
+                dir.display()
+            )));
+        }
         if matches!(self.backend, Backend::Mft) {
             #[cfg(windows)]
             return spacetess::volume::scan_mft(&root, self.workers);

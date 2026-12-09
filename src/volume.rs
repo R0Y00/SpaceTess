@@ -1,7 +1,9 @@
 //! Windows NTFS volume scanning. Use the raw MFT reader on non-seeking devices
 //! and retain the Windows layout iterator for compatibility and reconciliation.
 mod raw;
+mod snapshot;
 use crate::scan::{Directory, FileSize, Index, Usage, checked_root};
+pub use snapshot::scan_with_snapshot;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
@@ -52,6 +54,13 @@ fn utf16_bytes(b: &[u8], at: usize, length: u32) -> io::Result<&[u8]> {
         .ok_or_else(invalid)
 }
 fn os_name(bytes: &[u8]) -> OsString {
+    // NTFS stores UTF-16LE and Windows targets are little endian. Most names
+    // already have two-byte alignment in the native buffers and index records.
+    // All bit patterns are valid u16 values.
+    let (prefix, units, suffix) = unsafe { bytes.align_to::<u16>() };
+    if prefix.is_empty() && suffix.is_empty() {
+        return OsString::from_wide(units);
+    }
     let units: Vec<_> = bytes
         .chunks_exact(2)
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
@@ -60,16 +69,50 @@ fn os_name(bytes: &[u8]) -> OsString {
 }
 
 #[derive(Default)]
+struct ReferenceHasher(u64);
+
+impl std::hash::Hasher for ReferenceHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write_u64(&mut self, reference: u64) {
+        // Diffuse the sequence bits as well as the low MFT slot bits.
+        let mixed = (reference ^ (reference >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = mixed ^ (mixed >> 31);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut value = 0u64;
+        for &byte in bytes {
+            value = value.wrapping_mul(257).wrapping_add(u64::from(byte));
+        }
+        self.write_u64(value);
+    }
+}
+
+type ReferenceMap<T> = HashMap<u64, T, std::hash::BuildHasherDefault<ReferenceHasher>>;
+
+#[derive(Default)]
 struct Layout {
-    children: HashMap<u64, Vec<(u64, OsString)>>,
-    direct: HashMap<u64, Usage>,
+    children: ReferenceMap<Vec<(u64, OsString)>>,
+    direct: ReferenceMap<Usage>,
     largest: BinaryHeap<Reverse<(u64, u64, OsString)>>,
     root: Option<u64>,
+    records: Option<Vec<u8>>,
 }
 
 const RECORD_MASK: u64 = (1 << 48) - 1;
 
 impl Layout {
+    fn capturing(enabled: bool) -> Self {
+        Self {
+            records: enabled.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
     fn merge(&mut self, other: Self) {
         self.root = self.root.or(other.root);
         for (parent, mut children) in other.children {
@@ -84,6 +127,13 @@ impl Layout {
         self.largest.extend(other.largest);
         while self.largest.len() > 32 {
             self.largest.pop();
+        }
+        if let (Some(records), Some(mut incoming)) = (&mut self.records, other.records) {
+            if records.is_empty() {
+                *records = incoming;
+            } else {
+                records.append(&mut incoming);
+            }
         }
     }
 
@@ -169,6 +219,15 @@ impl Layout {
     }
 
     fn add(&mut self, id: u64, parent: u64, name: &[u8], attrs: u32, size: u64, allocated: u64) {
+        if let Some(records) = &mut self.records {
+            records.extend_from_slice(&id.to_le_bytes());
+            records.extend_from_slice(&parent.to_le_bytes());
+            records.extend_from_slice(&size.to_le_bytes());
+            records.extend_from_slice(&allocated.to_le_bytes());
+            records.extend_from_slice(&attrs.to_le_bytes());
+            records.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            records.extend_from_slice(name);
+        }
         let usage = self.direct.entry(parent).or_default();
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             usage.skipped += 1;
@@ -231,17 +290,18 @@ impl Layout {
                     .copied()
             })
             .ok_or_else(invalid)?;
-        let mut by_id = HashMap::from([(root, 0usize)]);
-        let mut stack = vec![root];
-        while let Some(parent) = stack.pop() {
-            let parent_index = by_id[&parent];
+        let mut by_id = ReferenceMap::default();
+        by_id.insert(root, 0usize);
+        let mut stack = vec![(root, 0)];
+        while let Some((parent, parent_index)) = stack.pop() {
             index.directories[parent_index].usage = self.direct.remove(&parent).unwrap_or_default();
             index.directories[parent_index]
                 .usage
                 .allocated_bytes
                 .get_or_insert(0);
             for (id, name) in self.children.remove(&parent).unwrap_or_default() {
-                if by_id.insert(id, index.directories.len()).is_some() {
+                let child_index = index.directories.len();
+                if by_id.insert(id, child_index).is_some() {
                     return Err(invalid());
                 }
                 index.directories.push(Directory {
@@ -249,7 +309,7 @@ impl Layout {
                     name,
                     usage: Usage::default(),
                 });
-                stack.push(id);
+                stack.push((id, child_index));
             }
         }
         if !self.direct.is_empty() || !self.children.is_empty() {
