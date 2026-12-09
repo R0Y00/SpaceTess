@@ -118,6 +118,18 @@ The next comparison used the same D: SSD with about 3.59 million files and direc
 
 The cold persistent-index test used the same D: volume and stored the 269 MB base index on a separate physical drive. File cache and standby pages were cleared before every run. The first build took 6.332 seconds. The next three runs without fixture changes took 0.413, 0.419 and 0.404 seconds. They read less than 1 MB from the scanned physical drive and about 269–272 MB from the index drive. In individual change-load runs, adding 1,000 small files took 0.412 seconds to refresh, adding a further 10,000 took 0.598 seconds, and deleting those 10,000 took 0.579 seconds. These refresh timings include reading the index and recomputing totals.
 
+### First scan without a saved index
+
+A contiguous child store and one lookup per parent reduced the work of merging MFT partitions. The two SpaceTess builds reported the same file and directory counts in all three rounds. Each trial used a cleared Windows file cache and standby list on D: and started without a SpaceTess index.
+
+| Tool | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| SpaceTess `2a92ce2` | 6.230 | 6.132 | 6.212 | 6.212 |
+| SpaceTess with contiguous directory links | 6.164 | 6.032 | 5.998 | 6.032 |
+| WizTree 4.34 (64-bit) | 8.483 | 8.406 | 8.317 | 8.406 |
+
+Read-only probes on this volume covered the 4.07 GB MFT. Reading the extents in physical order with 2 MiB requests took 5.635 seconds without decoding records. Coalescing adjacent requests up to 16 MiB took 5.745 seconds. Omitting unallocated pages reduced the requested data by up to 336 MB while increasing the request count. The four sparse plans took 6.026–6.210 seconds. An end-to-end comparison of MFT order and physical-offset order gave median in-process scan times of 5.981 and 5.984 seconds over four rounds. SpaceTess kept MFT order.
+
 ## License
 
 SpaceTess is licensed under [GPL-3.0-only](LICENSE).

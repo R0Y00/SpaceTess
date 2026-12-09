@@ -261,11 +261,11 @@ mod tests {
         let mut layout = Layout::default();
         segments.retain(extension, &segment(base ^ (1 << 48), &extension_attrs));
         assert!(segments.resolve_list(base, &mut layout).is_err());
-        assert!(layout.direct.is_empty());
+        assert!(layout.groups.is_empty());
         segments.retain(extension, &segment(base, &extension_attrs));
         segments.resolve_list(base, &mut layout).unwrap();
-        assert_eq!(layout.direct[&5].logical_bytes, 9);
-        assert_eq!(layout.direct[&5].allocated_bytes, Some(16));
-        assert_eq!(layout.direct[&5].files, 1);
+        assert_eq!(layout.groups[&5].usage.logical_bytes, 9);
+        assert_eq!(layout.groups[&5].usage.allocated_bytes, Some(16));
+        assert_eq!(layout.groups[&5].usage.files, 1);
     }
 }

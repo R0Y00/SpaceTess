@@ -95,9 +95,34 @@ impl std::hash::Hasher for ReferenceHasher {
 type ReferenceMap<T> = HashMap<u64, T, std::hash::BuildHasherDefault<ReferenceHasher>>;
 
 #[derive(Default)]
+struct DirectoryGroup {
+    usage: Usage,
+    first_child: usize,
+    last_child: usize,
+}
+
+struct Child {
+    id: u64,
+    name: OsString,
+    next: usize,
+}
+
+impl DirectoryGroup {
+    // One-based links let every parent share a contiguous child store.
+    fn append(&mut self, first: usize, last: usize, children: &mut [Child]) {
+        if self.last_child == 0 {
+            self.first_child = first;
+        } else {
+            children[self.last_child - 1].next = first;
+        }
+        self.last_child = last;
+    }
+}
+
+#[derive(Default)]
 struct Layout {
-    children: ReferenceMap<Vec<(u64, OsString)>>,
-    direct: ReferenceMap<Usage>,
+    groups: ReferenceMap<DirectoryGroup>,
+    children: Vec<Child>,
     largest: BinaryHeap<Reverse<(u64, u64, OsString)>>,
     root: Option<u64>,
     records: Option<Vec<u8>>,
@@ -115,14 +140,24 @@ impl Layout {
 
     fn merge(&mut self, other: Self) {
         self.root = self.root.or(other.root);
-        for (parent, mut children) in other.children {
-            self.children
-                .entry(parent)
-                .or_default()
-                .append(&mut children);
-        }
-        for (parent, usage) in other.direct {
-            self.direct.entry(parent).or_default().merge(usage);
+        let offset = self.children.len();
+        self.children
+            .extend(other.children.into_iter().map(|mut child| {
+                if child.next != 0 {
+                    child.next += offset;
+                }
+                child
+            }));
+        for (parent, incoming) in other.groups {
+            let group = self.groups.entry(parent).or_default();
+            group.usage.merge(incoming.usage);
+            if incoming.first_child != 0 {
+                group.append(
+                    incoming.first_child + offset,
+                    incoming.last_child + offset,
+                    &mut self.children,
+                );
+            }
         }
         self.largest.extend(other.largest);
         while self.largest.len() > 32 {
@@ -228,18 +263,22 @@ impl Layout {
             records.extend_from_slice(&(name.len() as u16).to_le_bytes());
             records.extend_from_slice(name);
         }
-        let usage = self.direct.entry(parent).or_default();
+        let group = self.groups.entry(parent).or_default();
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            usage.skipped += 1;
+            group.usage.skipped += 1;
             return;
         }
         if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            self.children
-                .entry(parent)
-                .or_default()
-                .push((id, os_name(name)));
+            self.children.push(Child {
+                id,
+                name: os_name(name),
+                next: 0,
+            });
+            let child = self.children.len();
+            group.append(child, child, &mut self.children);
             return;
         }
+        let usage = &mut group.usage;
         usage.files += 1;
         usage.allocated_bytes = Some(
             usage
@@ -282,41 +321,45 @@ impl Layout {
     fn finish(mut self, mut index: Index) -> io::Result<Index> {
         let root = self
             .root
-            .or_else(|| {
-                self.direct
-                    .keys()
-                    .chain(self.children.keys())
-                    .find(|k| *k & RECORD_MASK == 5)
-                    .copied()
-            })
+            .or_else(|| self.groups.keys().find(|k| *k & RECORD_MASK == 5).copied())
             .ok_or_else(invalid)?;
         let mut by_id = ReferenceMap::default();
+        by_id.reserve(self.children.len() + 1);
+        index.directories.reserve(self.children.len());
         by_id.insert(root, 0usize);
         let mut stack = vec![(root, 0)];
         while let Some((parent, parent_index)) = stack.pop() {
-            index.directories[parent_index].usage = self.direct.remove(&parent).unwrap_or_default();
+            let group = self.groups.remove(&parent).unwrap_or_default();
+            index.directories[parent_index].usage = group.usage;
             index.directories[parent_index]
                 .usage
                 .allocated_bytes
                 .get_or_insert(0);
-            for (id, name) in self.children.remove(&parent).unwrap_or_default() {
+            let mut next = group.first_child;
+            while next != 0 {
+                let child = &mut self.children[next - 1];
+                let id = child.id;
+                next = child.next;
                 let child_index = index.directories.len();
                 if by_id.insert(id, child_index).is_some() {
                     return Err(invalid());
                 }
                 index.directories.push(Directory {
                     parent: Some(parent_index),
-                    name,
+                    name: std::mem::take(&mut child.name),
                     usage: Usage::default(),
                 });
                 stack.push((id, child_index));
             }
         }
-        if !self.direct.is_empty() || !self.children.is_empty() {
+        if !self.groups.is_empty() {
             index.warnings.push(format!(
                 "Unattached or metadata-only directory groups: {} totals, {} child lists",
-                self.direct.len(),
-                self.children.len()
+                self.groups.len(),
+                self.groups
+                    .values()
+                    .filter(|group| group.first_child != 0)
+                    .count()
             ));
         }
         for Reverse((logical_bytes, parent, name)) in self.largest.into_sorted_vec() {
@@ -708,8 +751,24 @@ mod tests {
             root: Some(5),
             ..Default::default()
         };
-        parent.children.insert(5, vec![(42, "folder".into())]);
+        parent.add(42, 5, b"f\0o\0l\0d\0e\0r\0", FILE_ATTRIBUTE_DIRECTORY, 0, 0);
         let mut child = Layout::default();
+        child.add(
+            83,
+            5,
+            b"s\0i\0b\0l\0i\0n\0g\0",
+            FILE_ATTRIBUTE_DIRECTORY,
+            0,
+            0,
+        );
+        child.add(
+            84,
+            83,
+            b"n\0e\0s\0t\0e\0d\0",
+            FILE_ATTRIBUTE_DIRECTORY,
+            0,
+            0,
+        );
         for n in 1u64..=40 {
             let mut bytes = batch();
             let file = &mut bytes[16..];
@@ -726,6 +785,8 @@ mod tests {
         let index = parent.finish(Index::new("D:\\".into(), "test")).unwrap();
         assert_eq!(index.directories[0].usage.files, 40);
         assert_eq!(index.directories[1].usage.logical_bytes, 820);
+        assert_eq!(index.directories.len(), 4);
+        assert_eq!(index.path(3), Path::new(r"D:\sibling\nested"));
         assert_eq!(index.directories[0].usage.allocated_bytes, Some(40 * 4096));
         assert_eq!(index.largest_files.len(), 32);
         assert_eq!(index.largest_files[0].logical_bytes, 40);
