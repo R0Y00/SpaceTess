@@ -5,7 +5,7 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     ffi::OsString,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io,
     mem::size_of,
     os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -59,6 +59,7 @@ fn os_name(bytes: &[u8]) -> OsString {
 
 #[derive(Default)]
 struct Layout {
+    range: Option<FILE_REFERENCE_RANGE>,
     children: HashMap<u64, Vec<(u64, OsString)>>,
     direct: HashMap<u64, Usage>,
     largest: BinaryHeap<Reverse<(u64, u64, OsString)>>,
@@ -68,8 +69,34 @@ struct Layout {
 const RECORD_MASK: u64 = (1 << 48) - 1;
 
 impl Layout {
+    fn merge(&mut self, other: Self) {
+        self.root = self.root.or(other.root);
+        for (parent, mut children) in other.children {
+            self.children
+                .entry(parent)
+                .or_default()
+                .append(&mut children);
+        }
+        for (parent, usage) in other.direct {
+            self.direct.entry(parent).or_default().merge(usage);
+        }
+        self.largest.extend(other.largest);
+        while self.largest.len() > 32 {
+            self.largest.pop();
+        }
+    }
+
     fn file(&mut self, file: &[u8]) -> io::Result<()> {
         let id = u64_at(file, 16)?;
+        let record = id & RECORD_MASK;
+        if self.range.is_some_and(|r| {
+            record < r.StartingFileReferenceNumber || record > r.EndingFileReferenceNumber
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NTFS returned a record outside the requested range",
+            ));
+        }
         if id & RECORD_MASK == 5 {
             self.root = Some(id);
         }
@@ -256,8 +283,7 @@ pub fn supports_root(path: &Path) -> io::Result<bool> {
     )
 }
 
-pub fn scan(path: &Path) -> io::Result<Index> {
-    let root = checked_root(path)?;
+fn open_volume(root: &Path) -> io::Result<File> {
     let disk = match root.components().next() {
         Some(Component::Prefix(p)) if root.parent().is_none() => match p.kind() {
             Prefix::VerbatimDisk(c) | Prefix::Disk(c) => Some(c),
@@ -267,7 +293,7 @@ pub fn scan(path: &Path) -> io::Result<Index> {
     }
     .ok_or_else(|| io::Error::other("Volume scanning requires a local drive root such as D:\\"))?;
     let device = format!(r"\\.\{}:", disk as char);
-    let handle = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(device)
@@ -276,7 +302,37 @@ pub fn scan(path: &Path) -> io::Result<Index> {
                 e.kind(),
                 format!("Open the NTFS volume from an elevated terminal: {e}"),
             )
-        })?;
+        })
+}
+
+fn record_count(handle: &File) -> io::Result<u64> {
+    let mut data = NTFS_VOLUME_DATA_BUFFER::default();
+    let mut returned = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            std::ptr::null(),
+            0,
+            (&mut data as *mut NTFS_VOLUME_DATA_BUFFER).cast(),
+            size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if returned < size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32
+        || data.BytesPerFileRecordSegment == 0
+        || data.MftValidDataLength <= 0
+    {
+        return Err(invalid());
+    }
+    Ok((data.MftValidDataLength as u64).div_ceil(u64::from(data.BytesPerFileRecordSegment)))
+}
+
+fn enumerate(handle: File, range: Option<FILE_REFERENCE_RANGE>) -> io::Result<Layout> {
     let mut input = QUERY_FILE_LAYOUT_INPUT {
         Flags: QUERY_FILE_LAYOUT_RESTART
             | QUERY_FILE_LAYOUT_INCLUDE_NAMES
@@ -284,8 +340,16 @@ pub fn scan(path: &Path) -> io::Result<Index> {
             | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED,
         ..Default::default()
     };
+    if let Some(range) = range {
+        input.Anonymous.FilterEntryCount = 1;
+        input.FilterType = QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID;
+        input.Filter.FileReferenceRanges = [range];
+    }
     let mut buffer = vec![0u64; 256 * 1024];
-    let mut layout = Layout::default();
+    let mut layout = Layout {
+        range,
+        ..Layout::default()
+    };
     loop {
         let mut returned = 0;
         let capacity = buffer.len() * 8;
@@ -321,7 +385,107 @@ pub fn scan(path: &Path) -> io::Result<Index> {
         layout.batch(bytes)?;
         input.Flags &= !QUERY_FILE_LAYOUT_RESTART;
     }
-    layout.finish(Index::new(root, "ntfs-layout"))
+    Ok(layout)
+}
+
+pub fn scan(path: &Path) -> io::Result<Index> {
+    scan_impl(path, None)
+}
+
+pub fn scan_with_workers(path: &Path, workers: usize) -> io::Result<Index> {
+    if !(1..=64).contains(&workers) {
+        return Err(io::Error::other("Use 1 to 64 workers"));
+    }
+    scan_impl(path, Some(workers))
+}
+
+fn automatic_workers(handle: &File) -> usize {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        ..Default::default()
+    };
+    let mut descriptor = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&mut descriptor as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast(),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0
+        || returned < size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32
+        || descriptor.IncursSeekPenalty
+    {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+}
+
+fn scan_impl(path: &Path, requested: Option<usize>) -> io::Result<Index> {
+    let root = checked_root(path)?;
+    let handle = open_volume(&root)?;
+    let mut workers = requested.unwrap_or_else(|| automatic_workers(&handle));
+    let count = if workers > 1 {
+        record_count(&handle)?
+    } else {
+        0
+    };
+    if requested.is_none() && workers > 1 {
+        workers = (workers as u64).min(count.div_ceil(65_536)) as usize;
+    }
+    let layout = if workers == 1 {
+        enumerate(handle, None)?
+    } else {
+        let width = count.div_ceil(workers as u64);
+        workers = count.div_ceil(width) as usize;
+        let result = std::thread::scope(|scope| -> io::Result<Layout> {
+            let mut handles = Vec::new();
+            for partition in 0..workers {
+                let first = partition as u64 * width;
+                let reader = open_volume(&root)?;
+                let range = FILE_REFERENCE_RANGE {
+                    StartingFileReferenceNumber: first,
+                    EndingFileReferenceNumber: (first + width).min(count) - 1,
+                };
+                handles.push(scope.spawn(move || enumerate(reader, Some(range))));
+            }
+            let mut partials = handles.into_iter().map(|t| {
+                t.join()
+                    .map_err(|_| io::Error::other("NTFS scan worker panicked"))?
+            });
+            let mut layout = partials.next().ok_or_else(invalid)??;
+            for partial in partials {
+                layout.merge(partial?);
+            }
+            Ok(layout)
+        });
+        match result {
+            Err(ref err)
+                if err.kind() == io::ErrorKind::Unsupported
+                    || matches!(
+                        err.raw_os_error().map(|n| n as u32),
+                        Some(
+                            ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER
+                        )
+                    ) =>
+            {
+                workers = 1;
+                enumerate(handle, None)?
+            }
+            other => other?,
+        }
+    };
+    let mut index = Index::new(root, "ntfs-layout");
+    index.workers = workers;
+    layout.finish(index)
 }
 
 #[cfg(test)]
@@ -362,5 +526,54 @@ mod tests {
         let mut bad = bytes;
         bad[16 + 24..16 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Layout::default().batch(&bad).is_err());
+    }
+
+    #[test]
+    fn partition_filters_use_record_numbers_without_the_sequence_bits() {
+        let mut bytes = batch();
+        bytes[32..40].copy_from_slice(&((7u64 << 48) | 42).to_le_bytes());
+        let mut layout = Layout {
+            range: Some(FILE_REFERENCE_RANGE {
+                StartingFileReferenceNumber: 42,
+                EndingFileReferenceNumber: 42,
+            }),
+            ..Default::default()
+        };
+        layout.batch(&bytes).unwrap();
+        bytes[32..40].copy_from_slice(&43u64.to_le_bytes());
+        assert_eq!(
+            layout.batch(&bytes).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn merging_shards_preserves_cross_partition_parents_and_top_files() {
+        let mut parent = Layout {
+            root: Some(5),
+            ..Default::default()
+        };
+        parent.children.insert(5, vec![(42, "folder".into())]);
+        let mut child = Layout::default();
+        for n in 1u64..=40 {
+            let mut bytes = batch();
+            let file = &mut bytes[16..];
+            file[16..24].copy_from_slice(&(42 + n).to_le_bytes());
+            file[48..56].copy_from_slice(&42u64.to_le_bytes());
+            file[96..104].copy_from_slice(&n.to_le_bytes());
+            if n % 2 == 0 {
+                parent.batch(&bytes).unwrap();
+            } else {
+                child.batch(&bytes).unwrap();
+            }
+        }
+        parent.merge(child);
+        let index = parent.finish(Index::new("D:\\".into(), "test")).unwrap();
+        assert_eq!(index.directories[0].usage.files, 40);
+        assert_eq!(index.directories[1].usage.logical_bytes, 820);
+        assert_eq!(index.directories[0].usage.allocated_bytes, Some(40 * 4096));
+        assert_eq!(index.largest_files.len(), 32);
+        assert_eq!(index.largest_files[0].logical_bytes, 40);
+        assert_eq!(index.largest_files[31].logical_bytes, 9);
     }
 }

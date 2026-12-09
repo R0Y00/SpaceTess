@@ -47,7 +47,7 @@ struct Source {
     path: PathBuf,
     #[arg(long, value_enum, default_value = "auto")]
     backend: Backend,
-    /// Directory enumeration workers (1-64). Volume scans use the NTFS iterator.
+    /// Enumeration workers (1-64). One selects the sequential NTFS iterator.
     #[arg(long)]
     workers: Option<usize>,
 }
@@ -70,14 +70,12 @@ impl Source {
             Backend::Directory => false,
         };
         if volume {
-            if self.workers.is_some() {
-                return Err(io::Error::other(
-                    "--workers applies only to directory enumeration",
-                ));
-            }
             #[cfg(windows)]
             {
-                spacetess::volume::scan(&root)
+                match self.workers {
+                    Some(workers) => spacetess::volume::scan_with_workers(&root, workers),
+                    None => spacetess::volume::scan(&root),
+                }
             }
             #[cfg(not(windows))]
             {
@@ -138,7 +136,7 @@ fn run() -> io::Result<()> {
                 .collect();
             json(
                 &serde_json::json!({"backend":index.backend,"root":index.root.to_string_lossy(),"elapsed_ms":elapsed.as_secs_f64()*1000.0,
-                "directories":index.directories.len(),"usage":index.directories[0].usage,"largest_directories":folders,
+                "workers":index.workers,"directories":index.directories.len(),"usage":index.directories[0].usage,"largest_directories":folders,
                 "largest_files":index.largest_files,"warnings":index.warnings}),
             )
         }

@@ -13,18 +13,25 @@ fn volume_counts_resident_nonresident_and_hard_linked_data() {
     fs::hard_link(path.join("large"), path.join("alias")).unwrap();
     let root = base.ancestors().last().unwrap();
     assert!(volume::supports_root(root).unwrap());
-    let index = volume::scan(root).unwrap();
-    let id = index
-        .directories
-        .iter()
-        .enumerate()
-        .find(|(id, node)| node.name == path.file_name().unwrap() && index.path(*id) == path)
-        .unwrap()
-        .0;
-    let usage = index.directories[id].usage;
-    assert_eq!(usage.logical_bytes, 1024 * 1024 + 33);
-    assert_eq!(usage.files, 2);
-    assert!(usage.allocated_bytes.unwrap() > 0);
+    let mut sequential = None;
+    for workers in [1, 4] {
+        let index = volume::scan_with_workers(root, workers).unwrap();
+        let (_, node) = index
+            .directories
+            .iter()
+            .enumerate()
+            .find(|(id, node)| node.name == path.file_name().unwrap() && index.path(*id) == path)
+            .unwrap();
+        let usage = node.usage;
+        assert_eq!(usage.logical_bytes, 1024 * 1024 + 33);
+        assert_eq!(usage.files, 2);
+        assert!(usage.allocated_bytes.unwrap() > 0);
+        if let Some(expected) = sequential {
+            assert_eq!(usage, expected);
+        } else {
+            sequential = Some(usage);
+        }
+    }
 }
 
 #[test]

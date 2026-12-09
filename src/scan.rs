@@ -56,6 +56,7 @@ pub struct FileSize {
 
 pub struct Index {
     pub root: PathBuf,
+    pub workers: usize,
     pub backend: &'static str,
     pub directories: Vec<Directory>,
     pub largest_files: Vec<FileSize>,
@@ -66,6 +67,7 @@ impl Index {
     pub(crate) fn new(root: PathBuf, backend: &'static str) -> Self {
         Self {
             root,
+            workers: 1,
             backend,
             directories: vec![Directory {
                 parent: None,
@@ -171,6 +173,7 @@ pub fn walk(root: &Path, workers: usize) -> io::Result<Index> {
     }
     let root = checked_root(root)?;
     let mut index = Index::new(root.clone(), "directory");
+    index.workers = workers;
     let (jobs, receiver) = mpsc::channel::<(usize, PathBuf)>();
     let receiver = Mutex::new(receiver);
     let (done, results) = mpsc::sync_channel(workers * 2);
