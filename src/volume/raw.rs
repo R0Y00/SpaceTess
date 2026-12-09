@@ -1,16 +1,18 @@
 //! Read the unnamed $MFT stream by volume extent. Resolve ambiguous records
 //! through NTFS so both scan paths use the same size and hard-link policies.
+mod attributes;
+
 use super::*;
+use attributes::{Attributes, FileMetadata, Segments};
 use std::os::windows::fs::FileExt;
 
-const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const ALIGNMENT: usize = 4096;
 const STANDARD_INFORMATION: u32 = 0x10;
 const ATTRIBUTE_LIST: u32 = 0x20;
 const FILE_NAME: u32 = 0x30;
 const DATA: u32 = 0x80;
 const IN_USE: u16 = 1;
-const HAS_DIRECTORY_INDEX: u16 = 2;
 const UPDATE_SEQUENCE_STRIDE: usize = 512;
 const DATA_COMPRESSED_OR_SPARSE: u16 = 0x8001;
 
@@ -167,6 +169,7 @@ fn resident(attr: &[u8]) -> io::Result<&[u8]> {
 struct Partition {
     layout: Layout,
     deferred: Vec<u64>,
+    segments: Segments,
 }
 
 impl Partition {
@@ -192,9 +195,12 @@ impl Partition {
             self.layout.root = Some(id);
             return Ok(());
         }
-        // Extension attributes are reconciled at their base record.
+        // Base and extension records can come from separate readers.
         let base = u64_at(record, 32)? & RECORD_MASK;
         if base != 0 {
+            if base >= 16 && self.segments.can_retain(record) && fixup(record).is_ok() {
+                self.segments.retain(id, record);
+            }
             return Ok(());
         }
         if self.decode_base(id, record, flags).is_err() {
@@ -205,82 +211,19 @@ impl Partition {
 
     fn decode_base(&mut self, id: u64, record: &mut [u8], flags: u16) -> io::Result<()> {
         fixup(record)?;
-        let start = usize::from(u16_at(record, 20)?);
-        let used = u32_at(record, 24)? as usize;
-        let mut attrs = record.get(start..used).ok_or_else(invalid)?;
-        let mut file_attrs = None;
-        let mut name = None;
-        let mut primary_name = false;
-        let mut sizes = None;
-        loop {
-            let kind = u32_at(attrs, 0)?;
-            if kind == u32::MAX {
-                break;
-            }
-            let length = u32_at(attrs, 4)? as usize;
-            if length < 24 || !length.is_multiple_of(8) {
-                return Err(invalid());
-            }
-            let attr = attrs.get(..length).ok_or_else(invalid)?;
-            attrs = &attrs[length..];
-            match kind {
-                STANDARD_INFORMATION if attr[8] == 0 => {
-                    file_attrs = Some(u32_at(resident(attr)?, 32)?);
+        let mut attrs = Attributes::new(record)?;
+        let mut metadata = FileMetadata::default();
+        while let Some((kind, attr)) = attrs.next()? {
+            if kind == ATTRIBUTE_LIST {
+                if attr[8] != 0 || !self.segments.can_retain(record) {
+                    return Err(invalid());
                 }
-                ATTRIBUTE_LIST => return Err(invalid()),
-                FILE_NAME if attr[8] == 0 => {
-                    let value = resident(attr)?;
-                    let characters = *value.get(64).ok_or_else(invalid)?;
-                    let namespace = *value.get(65).ok_or_else(invalid)?;
-                    if namespace > 3 || characters == 0 {
-                        return Err(invalid());
-                    }
-                    if namespace != 2 && !primary_name {
-                        primary_name = namespace & 1 != 0;
-                        if name.is_none() || primary_name {
-                            name = Some((
-                                u64_at(value, 0)?,
-                                utf16_bytes(value, 66, u32::from(characters) * 2)?,
-                            ));
-                        }
-                    }
-                }
-                DATA if attr[9] == 0 => {
-                    if sizes.is_some() {
-                        return Err(invalid());
-                    }
-                    sizes = Some(match attr[8] {
-                        0 => {
-                            let length = resident(attr)?.len() as u64;
-                            (length, length.next_multiple_of(8))
-                        }
-                        1 if u64_at(attr, 16)? == 0 => {
-                            let compressed_or_sparse =
-                                u16_at(attr, 12)? & DATA_COMPRESSED_OR_SPARSE != 0;
-                            let allocated_offset = if compressed_or_sparse { 64 } else { 40 };
-                            (u64_at(attr, 48)?, u64_at(attr, allocated_offset)?)
-                        }
-                        _ => return Err(invalid()),
-                    });
-                }
-                _ => (),
+                self.segments.retain_list(id, record);
+                return Ok(());
             }
+            metadata.add_attribute(kind, attr, false)?;
         }
-        let mut file_attrs = file_attrs.ok_or_else(invalid)?;
-        if flags & HAS_DIRECTORY_INDEX != 0 {
-            file_attrs |= FILE_ATTRIBUTE_DIRECTORY;
-        }
-        let (parent, bytes) = name.ok_or_else(invalid)?;
-        let (size, allocated) = match sizes {
-            Some(value) => value,
-            None if file_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 => {
-                (0, 0)
-            }
-            None => return Err(invalid()),
-        };
-        self.layout
-            .add(id, parent, bytes, file_attrs, size, allocated);
-        Ok(())
+        metadata.add_to(&mut self.layout, id, flags)
     }
 }
 
@@ -376,6 +319,7 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
                 .map_err(|_| io::Error::other("MFT scan worker panicked"))??;
             combined.layout.merge(partial.layout);
             combined.deferred.append(&mut partial.deferred);
+            combined.segments.merge(partial.segments);
         }
         Ok(combined)
     })?;
@@ -384,6 +328,9 @@ pub(super) fn scan(path: &Path, requested: Option<usize>) -> io::Result<Index> {
             "MFT extent mapping changed during the scan",
         ));
     }
+    combined
+        .segments
+        .resolve(&mut combined.layout, &mut combined.deferred);
     let ranges = ranges(combined.deferred);
     if !ranges.is_empty() {
         // Group sparse exceptions after the sequential reads so both access

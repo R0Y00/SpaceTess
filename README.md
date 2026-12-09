@@ -21,7 +21,7 @@ Install the stable Rust MSVC toolchain and Visual Studio C++ Build Tools, then r
 
 | Backend | How it works | Accounting |
 | --- | --- | --- |
-| `mft` | Reads the MFT extents through the volume handle in aligned 4 MiB chunks. Parallel readers decode records locally. Windows resolves records whose attributes span segments or require additional validation. | Shares the logical-size, allocated-size and hard-link accounting used by `volume`. |
+| `mft` | Reads MFT extents through the volume handle in aligned 2 MiB chunks. Parallel readers decode records locally. The scanner resolves resident attribute lists against the captured record segments and asks Windows for records it cannot resolve with confidence. | Shares the logical-size, allocated-size and hard-link accounting used by `volume`. |
 | `volume` | Reads names, parent references and stream lengths in batches through NTFS volume-layout iterators. On a large SSD, independent readers handle disjoint ranges of MFT record numbers and merge directory totals and the largest files. | Attributes each file once to a long-name parent. Reports logical and allocated bytes for the unnamed data stream. |
 | `directory` | Uses a worker pool and large-fetch Win32 directory enumeration. On Windows, enumeration supplies names, lengths and write times without opening every file. | Counts logical bytes per directory entry. Hard links can contribute more than once. Allocated bytes are reported as null. |
 
@@ -90,6 +90,16 @@ The direct MFT reader was then tested with the same cold-cache procedure. SpaceT
 | SpaceTess Windows layout enumeration | 8.658 | 8.259 | 8.509 | 8.509 |
 | SpaceTess direct MFT reader | 6.752 | 6.753 | 6.805 | 6.753 |
 | WizTree 4.34 (64-bit) | 8.273 | 8.259 | 8.266 | 8.266 |
+
+Resolving resident attribute lists locally reduced the number of record ranges passed to Windows layout queries. A second cold-cache comparison used the committed direct reader as the baseline.
+
+| Tool | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| SpaceTess direct reader (`83fa96e`) | 6.857 | 6.861 | 6.807 | 6.857 |
+| SpaceTess with local attribute-list resolution | 6.290 | 6.278 | 6.194 | 6.278 |
+| WizTree 4.34 (64-bit) | 8.302 | 8.220 | 8.299 | 8.299 |
+
+Skipping empty MFT blocks based on the allocation bitmap reduced reads on this volume by up to 250 MB in exploratory runs. The timed scans were slower with those read plans, so this build reads the original extents.
 
 ## License
 
