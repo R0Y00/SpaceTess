@@ -1,5 +1,6 @@
-//! NTFS owns the MFT parser. Request names and stream lengths together through
-//! its volume layout iterator instead of opening each file to discover its size.
+//! Windows NTFS volume scanning. Use the raw MFT reader on non-seeking devices
+//! and retain the Windows layout iterator for compatibility and reconciliation.
+mod raw;
 use crate::scan::{Directory, FileSize, Index, Usage, checked_root};
 use std::{
     cmp::Reverse,
@@ -10,6 +11,7 @@ use std::{
     mem::size_of,
     os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, Prefix},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -59,7 +61,6 @@ fn os_name(bytes: &[u8]) -> OsString {
 
 #[derive(Default)]
 struct Layout {
-    range: Option<FILE_REFERENCE_RANGE>,
     children: HashMap<u64, Vec<(u64, OsString)>>,
     direct: HashMap<u64, Usage>,
     largest: BinaryHeap<Reverse<(u64, u64, OsString)>>,
@@ -86,12 +87,23 @@ impl Layout {
         }
     }
 
-    fn file(&mut self, file: &[u8]) -> io::Result<()> {
+    fn file(&mut self, file: &[u8], ranges: &[FILE_REFERENCE_RANGE]) -> io::Result<()> {
         let id = u64_at(file, 16)?;
         let record = id & RECORD_MASK;
-        if self.range.is_some_and(|r| {
-            record < r.StartingFileReferenceNumber || record > r.EndingFileReferenceNumber
-        }) {
+        let matching = match ranges {
+            [] => true,
+            [range] => {
+                record >= range.StartingFileReferenceNumber
+                    && record <= range.EndingFileReferenceNumber
+            }
+            ranges => {
+                let i = ranges.partition_point(|range| range.EndingFileReferenceNumber < record);
+                ranges
+                    .get(i)
+                    .is_some_and(|range| range.StartingFileReferenceNumber <= record)
+            }
+        };
+        if !matching {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "NTFS returned a record outside the requested range",
@@ -129,16 +141,8 @@ impl Layout {
         let Some((parent, bytes)) = chosen else {
             return Ok(());
         };
-        let usage = self.direct.entry(parent).or_default();
-        if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            usage.skipped += 1;
-            return Ok(());
-        }
-        if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            self.children
-                .entry(parent)
-                .or_default()
-                .push((id, os_name(bytes)));
+        if attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            self.add(id, parent, bytes, attr, 0, 0);
             return Ok(());
         }
         let mut size = 0;
@@ -160,6 +164,23 @@ impl Layout {
                 stream = tail(stream, offset, 48)?;
             }
         }
+        self.add(id, parent, bytes, attr, size, allocated);
+        Ok(())
+    }
+
+    fn add(&mut self, id: u64, parent: u64, name: &[u8], attrs: u32, size: u64, allocated: u64) {
+        let usage = self.direct.entry(parent).or_default();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            usage.skipped += 1;
+            return;
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            self.children
+                .entry(parent)
+                .or_default()
+                .push((id, os_name(name)));
+            return;
+        }
         usage.files += 1;
         usage.allocated_bytes = Some(
             usage
@@ -169,15 +190,14 @@ impl Layout {
         );
         usage.logical_bytes = usage.logical_bytes.saturating_add(size);
         if self.largest.len() < 32 || size >= self.largest.peek().unwrap().0.0 {
-            self.largest.push(Reverse((size, parent, os_name(bytes))));
+            self.largest.push(Reverse((size, parent, os_name(name))));
             if self.largest.len() > 32 {
                 self.largest.pop();
             }
         }
-        Ok(())
     }
 
-    fn batch(&mut self, b: &[u8]) -> io::Result<()> {
+    fn batch(&mut self, b: &[u8], ranges: &[FILE_REFERENCE_RANGE]) -> io::Result<()> {
         let count = u32_at(b, 0)?;
         if count == 0 {
             return Err(invalid());
@@ -189,12 +209,12 @@ impl Layout {
                 if i + 1 != count {
                     return Err(invalid());
                 }
-                return self.file(row);
+                return self.file(row, ranges);
             }
             if next < 40 || next > row.len() {
                 return Err(invalid());
             }
-            self.file(&row[..next])?;
+            self.file(&row[..next], ranges)?;
             row = &row[next..];
         }
         Err(invalid())
@@ -284,15 +304,7 @@ pub fn supports_root(path: &Path) -> io::Result<bool> {
 }
 
 fn open_volume(root: &Path) -> io::Result<File> {
-    let disk = match root.components().next() {
-        Some(Component::Prefix(p)) if root.parent().is_none() => match p.kind() {
-            Prefix::VerbatimDisk(c) | Prefix::Disk(c) => Some(c),
-            _ => None,
-        },
-        _ => None,
-    }
-    .ok_or_else(|| io::Error::other("Volume scanning requires a local drive root such as D:\\"))?;
-    let device = format!(r"\\.\{}:", disk as char);
+    let device = volume_device(root)?;
     OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -305,7 +317,19 @@ fn open_volume(root: &Path) -> io::Result<File> {
         })
 }
 
-fn record_count(handle: &File) -> io::Result<u64> {
+fn volume_device(root: &Path) -> io::Result<String> {
+    let disk = match root.components().next() {
+        Some(Component::Prefix(p)) if root.parent().is_none() => match p.kind() {
+            Prefix::VerbatimDisk(c) | Prefix::Disk(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| io::Error::other("Volume scanning requires a local drive root such as D:\\"))?;
+    Ok(format!(r"\\.\{}:", disk as char))
+}
+
+fn volume_data(handle: &File) -> io::Result<NTFS_VOLUME_DATA_BUFFER> {
     let mut data = NTFS_VOLUME_DATA_BUFFER::default();
     let mut returned = 0;
     let ok = unsafe {
@@ -329,27 +353,41 @@ fn record_count(handle: &File) -> io::Result<u64> {
     {
         return Err(invalid());
     }
+    Ok(data)
+}
+
+fn record_count(handle: &File) -> io::Result<u64> {
+    let data = volume_data(handle)?;
     Ok((data.MftValidDataLength as u64).div_ceil(u64::from(data.BytesPerFileRecordSegment)))
 }
 
-fn enumerate(handle: File, range: Option<FILE_REFERENCE_RANGE>) -> io::Result<Layout> {
-    let mut input = QUERY_FILE_LAYOUT_INPUT {
-        Flags: QUERY_FILE_LAYOUT_RESTART
-            | QUERY_FILE_LAYOUT_INCLUDE_NAMES
-            | QUERY_FILE_LAYOUT_INCLUDE_STREAMS
-            | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED,
-        ..Default::default()
-    };
-    if let Some(range) = range {
-        input.Anonymous.FilterEntryCount = 1;
-        input.FilterType = QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID;
-        input.Filter.FileReferenceRanges = [range];
+fn enumerate(
+    handle: &File,
+    ranges: &[FILE_REFERENCE_RANGE],
+    buffer: &mut Vec<u64>,
+    layout: &mut Layout,
+) -> io::Result<()> {
+    let flags = QUERY_FILE_LAYOUT_RESTART
+        | QUERY_FILE_LAYOUT_INCLUDE_NAMES
+        | QUERY_FILE_LAYOUT_INCLUDE_STREAMS
+        | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED;
+    // The Windows ABI has a 16-byte input header followed by an inline range array.
+    let mut input = Vec::with_capacity(2 + 2 * ranges.len().max(1));
+    input.push((u64::from(flags) << 32) | ranges.len() as u64);
+    input.push(if ranges.is_empty() {
+        0
+    } else {
+        QUERY_FILE_LAYOUT_FILTER_TYPE_FILEID as u64
+    });
+    for range in ranges {
+        input.extend([
+            range.StartingFileReferenceNumber,
+            range.EndingFileReferenceNumber,
+        ]);
     }
-    let mut buffer = vec![0u64; 256 * 1024];
-    let mut layout = Layout {
-        range,
-        ..Layout::default()
-    };
+    if ranges.is_empty() {
+        input.extend([0, 0]);
+    }
     loop {
         let mut returned = 0;
         let capacity = buffer.len() * 8;
@@ -358,8 +396,8 @@ fn enumerate(handle: File, range: Option<FILE_REFERENCE_RANGE>) -> io::Result<La
             DeviceIoControl(
                 handle.as_raw_handle(),
                 FSCTL_QUERY_FILE_LAYOUT,
-                (&input as *const QUERY_FILE_LAYOUT_INPUT).cast(),
-                size_of::<QUERY_FILE_LAYOUT_INPUT>() as u32,
+                input.as_ptr().cast(),
+                (input.len() * 8) as u32,
                 buffer.as_mut_ptr().cast(),
                 capacity as u32,
                 &mut returned,
@@ -382,21 +420,59 @@ fn enumerate(handle: File, range: Option<FILE_REFERENCE_RANGE>) -> io::Result<La
         }
         let bytes =
             unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), returned as usize) };
-        layout.batch(bytes)?;
-        input.Flags &= !QUERY_FILE_LAYOUT_RESTART;
+        layout.batch(bytes, ranges)?;
+        input[0] &= !(u64::from(QUERY_FILE_LAYOUT_RESTART) << 32);
     }
+    Ok(())
+}
+
+fn buffer() -> Vec<u64> {
+    vec![0; 256 * 1024]
+}
+
+fn sequential(handle: &File) -> io::Result<Layout> {
+    let mut layout = Layout::default();
+    enumerate(handle, &[], &mut buffer(), &mut layout)?;
     Ok(layout)
 }
 
 pub fn scan(path: &Path) -> io::Result<Index> {
-    scan_impl(path, None)
+    scan_auto(path, None)
+}
+
+pub fn scan_auto(path: &Path, workers: Option<usize>) -> io::Result<Index> {
+    check_workers(workers)?;
+    let root = checked_root(path)?;
+    let handle = open_volume(&root)?;
+    if automatic_workers(&handle) == 1 || workers == Some(1) {
+        return scan_layout(&root, workers);
+    }
+    match raw::scan(&root, workers) {
+        Ok(index) => Ok(index),
+        Err(error) => {
+            let mut index = scan_layout(&root, workers)?;
+            index.warnings.push(format!(
+                "Direct MFT scan failed. Used Windows layout enumeration. {error}"
+            ));
+            Ok(index)
+        }
+    }
 }
 
 pub fn scan_with_workers(path: &Path, workers: usize) -> io::Result<Index> {
-    if !(1..=64).contains(&workers) {
+    scan_layout(path, Some(workers))
+}
+
+pub fn scan_mft(path: &Path, workers: Option<usize>) -> io::Result<Index> {
+    check_workers(workers)?;
+    raw::scan(path, workers)
+}
+
+fn check_workers(workers: Option<usize>) -> io::Result<()> {
+    if workers.is_some_and(|n| !(1..=64).contains(&n)) {
         return Err(io::Error::other("Use 1 to 64 workers"));
     }
-    scan_impl(path, Some(workers))
+    Ok(())
 }
 
 fn automatic_workers(handle: &File) -> usize {
@@ -426,10 +502,11 @@ fn automatic_workers(handle: &File) -> usize {
     }
     std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(8)
+        .min(16)
 }
 
-fn scan_impl(path: &Path, requested: Option<usize>) -> io::Result<Index> {
+pub fn scan_layout(path: &Path, requested: Option<usize>) -> io::Result<Index> {
+    check_workers(requested)?;
     let root = checked_root(path)?;
     let handle = open_volume(&root)?;
     let mut workers = requested.unwrap_or_else(|| automatic_workers(&handle));
@@ -442,20 +519,34 @@ fn scan_impl(path: &Path, requested: Option<usize>) -> io::Result<Index> {
         workers = (workers as u64).min(count.div_ceil(65_536)) as usize;
     }
     let layout = if workers == 1 {
-        enumerate(handle, None)?
+        sequential(&handle)?
     } else {
-        let width = count.div_ceil(workers as u64);
-        workers = count.div_ceil(width) as usize;
+        // Equal record counts can contain very different numbers of live files.
+        // Give each reader more ranges as it finishes to reduce the tail latency.
+        let width = count.div_ceil(workers as u64 * 4).max(16_384);
+        workers = (workers as u64).min(count.div_ceil(width)) as usize;
+        let next = AtomicU64::new(0);
         let result = std::thread::scope(|scope| -> io::Result<Layout> {
             let mut handles = Vec::new();
-            for partition in 0..workers {
-                let first = partition as u64 * width;
+            for _ in 0..workers {
+                let next = &next;
                 let reader = open_volume(&root)?;
-                let range = FILE_REFERENCE_RANGE {
-                    StartingFileReferenceNumber: first,
-                    EndingFileReferenceNumber: (first + width).min(count) - 1,
-                };
-                handles.push(scope.spawn(move || enumerate(reader, Some(range))));
+                handles.push(scope.spawn(move || -> io::Result<Layout> {
+                    let mut layout = Layout::default();
+                    let mut buffer = buffer();
+                    loop {
+                        let first = next.fetch_add(width, Ordering::Relaxed);
+                        if first >= count {
+                            break;
+                        }
+                        let range = FILE_REFERENCE_RANGE {
+                            StartingFileReferenceNumber: first,
+                            EndingFileReferenceNumber: (first + width).min(count) - 1,
+                        };
+                        enumerate(&reader, &[range], &mut buffer, &mut layout)?;
+                    }
+                    Ok(layout)
+                }));
             }
             let mut partials = handles.into_iter().map(|t| {
                 t.join()
@@ -478,7 +569,7 @@ fn scan_impl(path: &Path, requested: Option<usize>) -> io::Result<Index> {
                     ) =>
             {
                 workers = 1;
-                enumerate(handle, None)?
+                sequential(&handle)?
             }
             other => other?,
         }
@@ -511,7 +602,7 @@ mod tests {
     #[test]
     fn parses_unnamed_stream_and_keeps_logical_and_allocated_separate() {
         let mut layout = Layout::default();
-        layout.batch(&batch()).unwrap();
+        layout.batch(&batch(), &[]).unwrap();
         let index = layout.finish(Index::new("D:\\".into(), "test")).unwrap();
         assert_eq!(index.directories[0].usage.logical_bytes, 7);
         assert_eq!(index.directories[0].usage.allocated_bytes, Some(4096));
@@ -521,28 +612,32 @@ mod tests {
     fn rejects_truncated_records_and_bad_offsets() {
         let bytes = batch();
         for end in 0..bytes.len() {
-            assert!(Layout::default().batch(&bytes[..end]).is_err());
+            assert!(Layout::default().batch(&bytes[..end], &[]).is_err());
         }
         let mut bad = bytes;
         bad[16 + 24..16 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(Layout::default().batch(&bad).is_err());
+        assert!(Layout::default().batch(&bad, &[]).is_err());
     }
 
     #[test]
     fn partition_filters_use_record_numbers_without_the_sequence_bits() {
         let mut bytes = batch();
         bytes[32..40].copy_from_slice(&((7u64 << 48) | 42).to_le_bytes());
-        let mut layout = Layout {
-            range: Some(FILE_REFERENCE_RANGE {
+        let mut layout = Layout::default();
+        let ranges = [
+            FILE_REFERENCE_RANGE {
+                StartingFileReferenceNumber: 24,
+                EndingFileReferenceNumber: 30,
+            },
+            FILE_REFERENCE_RANGE {
                 StartingFileReferenceNumber: 42,
                 EndingFileReferenceNumber: 42,
-            }),
-            ..Default::default()
-        };
-        layout.batch(&bytes).unwrap();
+            },
+        ];
+        layout.batch(&bytes, &ranges).unwrap();
         bytes[32..40].copy_from_slice(&43u64.to_le_bytes());
         assert_eq!(
-            layout.batch(&bytes).unwrap_err().kind(),
+            layout.batch(&bytes, &ranges).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
     }
@@ -562,9 +657,9 @@ mod tests {
             file[48..56].copy_from_slice(&42u64.to_le_bytes());
             file[96..104].copy_from_slice(&n.to_le_bytes());
             if n % 2 == 0 {
-                parent.batch(&bytes).unwrap();
+                parent.batch(&bytes, &[]).unwrap();
             } else {
-                child.batch(&bytes).unwrap();
+                child.batch(&bytes, &[]).unwrap();
             }
         }
         parent.merge(child);

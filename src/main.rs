@@ -40,6 +40,7 @@ enum Command {
 enum Backend {
     Auto,
     Volume,
+    Mft,
     Directory,
 }
 #[derive(Args)]
@@ -47,7 +48,7 @@ struct Source {
     path: PathBuf,
     #[arg(long, value_enum, default_value = "auto")]
     backend: Backend,
-    /// Enumeration workers (1-64). One selects the sequential NTFS iterator.
+    /// Enumeration workers (1-64). Use one with volume enumeration for a sequential scan.
     #[arg(long)]
     workers: Option<usize>,
 }
@@ -55,6 +56,12 @@ struct Source {
 impl Source {
     fn index(&self) -> io::Result<scan::Index> {
         let root = scan::checked_root(&self.path)?;
+        if matches!(self.backend, Backend::Mft) {
+            #[cfg(windows)]
+            return spacetess::volume::scan_mft(&root, self.workers);
+            #[cfg(not(windows))]
+            return Err(io::Error::other("Direct MFT scanning requires Windows"));
+        }
         let volume = match self.backend {
             Backend::Auto => {
                 #[cfg(windows)]
@@ -67,14 +74,14 @@ impl Source {
                 }
             }
             Backend::Volume => true,
-            Backend::Directory => false,
+            Backend::Mft | Backend::Directory => false,
         };
         if volume {
             #[cfg(windows)]
             {
-                match self.workers {
-                    Some(workers) => spacetess::volume::scan_with_workers(&root, workers),
-                    None => spacetess::volume::scan(&root),
+                match self.backend {
+                    Backend::Volume => spacetess::volume::scan_layout(&root, self.workers),
+                    _ => spacetess::volume::scan_auto(&root, self.workers),
                 }
             }
             #[cfg(not(windows))]

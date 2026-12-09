@@ -21,12 +21,13 @@ Install the stable Rust MSVC toolchain and Visual Studio C++ Build Tools, then r
 
 | Backend | How it works | Accounting |
 | --- | --- | --- |
+| `mft` | Reads the MFT extents through the volume handle in aligned 4 MiB chunks. Parallel readers decode records locally. Windows resolves records whose attributes span segments or require additional validation. | Shares the logical-size, allocated-size and hard-link accounting used by `volume`. |
 | `volume` | Reads names, parent references and stream lengths in batches through NTFS volume-layout iterators. On a large SSD, independent readers handle disjoint ranges of MFT record numbers and merge directory totals and the largest files. | Attributes each file once to a long-name parent. Reports logical and allocated bytes for the unnamed data stream. |
 | `directory` | Uses a worker pool and large-fetch Win32 directory enumeration. On Windows, enumeration supplies names, lengths and write times without opening every file. | Counts logical bytes per directory entry. Hard links can contribute more than once. Allocated bytes are reported as null. |
 
-`auto` selects the volume backend for local NTFS drive roots and directory enumeration for other paths. A denied volume open returns an error. Use `--backend directory` to explicitly choose enumeration on an NTFS drive root. Directory worker count defaults to the available CPU count capped at eight. Try fewer workers on a rotating or network drive.
+`auto` selects direct MFT reads for supported local NTFS SSD volumes. If direct reading fails, it uses Windows volume-layout enumeration and includes the reason in the report. Use `--backend volume` to select Windows volume-layout enumeration explicitly, `--backend mft` to require direct MFT reads, or `--backend directory` to walk the file tree. Directory enumeration is the default for other paths, with up to eight workers. A denied volume open returns an error.
 
-For whole-volume scans, SpaceTess queries the device's seek penalty. Rotating and unknown devices use one sequential iterator. On non-seeking devices the default scales with the MFT size and available CPUs, up to eight readers. Use `--workers 1` for the sequential path or set a worker count explicitly to tune a particular drive. If Windows does not support file-ID range filters, SpaceTess retries the full sequential iterator. The scan report includes the effective worker count. Ranges cover the MFT length sampled at startup; records created beyond that length during a scan can appear on the next scan.
+For automatic whole-volume scans, SpaceTess queries the device's seek penalty. Rotating and unknown devices use one sequential Windows layout iterator. Direct MFT scans default to at most four readers. Parallel layout enumeration scales with the MFT size and available CPUs, up to 16 readers. Readers take more work as they finish. Use `--workers 1` with the volume backend for sequential enumeration. If Windows does not support layout range filters, SpaceTess retries the full sequential iterator. The scan report includes the effective worker count. The direct reader uses the on-disk MFT. Recent writes that Windows has yet to persist can appear on the next scan.
 
 The index retains one node per directory and a bounded set of large files. Full paths are reconstructed from parent links. Directory totals are rolled up once. Both backends skip reparse points. NTFS metadata records, alternate streams and unreachable directory groups are outside the reported user-file totals. Concurrent changes can affect a live scan. Inspect warnings and error counts when comparing results.
 
@@ -46,13 +47,13 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The Windows junction test creates a temporary directory junction. Two opt-in integration tests exercise the native volume API and Shell recycling. The first reads the entire NTFS volume containing the workspace. The second recycles a generated cache in the system temporary directory.
+The Windows junction test creates a temporary directory junction. The opt-in volume tests compare Windows layout results and direct MFT results for temporary files on the NTFS volume containing the workspace. The opt-in Shell test recycles a generated cache in the system temporary directory.
 
 ```powershell
 cargo test --release --locked --test windows_live -- --ignored --test-threads=1
 ```
 
-The whole-volume approach draws on NTFS scanning in [wimlib](https://github.com/ebiggers/wimlib/blob/master/src/win32_capture.c) and the [Windows volume layout API](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-query-file-layout). Cache identification follows the [Cargo build cache layout](https://doc.rust-lang.org/cargo/reference/build-cache.html) and the [cache directory tag specification](https://bford.info/cachedir/).
+The whole-volume approaches use the [Windows volume layout API](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-query-file-layout) and [volume extent mapping](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-get-retrieval-pointers). [wimlib](https://github.com/ebiggers/wimlib/blob/master/src/win32_capture.c) and [WinDirStat](https://github.com/windirstat/windirstat/blob/master/windirstat/FinderNtfs.cpp) provide examples of the two approaches. Cache identification follows the [Cargo build cache layout](https://doc.rust-lang.org/cargo/reference/build-cache.html) and the [cache directory tag specification](https://bford.info/cachedir/).
 
 ### Compare whole-volume performance
 
@@ -73,6 +74,22 @@ On December 9, 2026, an elevated run on a 1 TB Kingston NV2 NVMe drive gave the 
 | WizTree 4.31 (64-bit) | 14.688 | 14.824 | 14.354 | 14.688 |
 
 The optimized build finished 21.2% sooner than the baseline. Both SpaceTess builds reported 3,135,477 files and 457,662 directories in all three rounds. WizTree reported 3,290,079 files and 458,271 directories. These warm-cache numbers compare the two CLI workflows on this drive. The benchmark did not isolate cold-start performance or attribute every counting difference. In a separate diagnostic run, WizTree logged about 14 seconds from scanner initialization to scan completion, with timestamps recorded to the nearest second.
+
+A later cold-cache comparison on the same SSD cleared the Windows system file cache and standby list before each launch. The drive recorded 4.076–4.096 GB of physical reads per trial. All three tools ran from an elevated terminal in rotating order, with the same reports as above.
+
+| Tool | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| SpaceTess `4e62b18` (8 readers, one range each) | 8.889 | 8.945 | 9.107 | 8.945 |
+| SpaceTess (16 readers, dynamic ranges) | 8.303 | 8.249 | 8.465 | 8.303 |
+| WizTree 4.34 (64-bit) | 8.129 | 8.116 | 8.079 | 8.116 |
+
+The direct MFT reader was then tested with the same cold-cache procedure. SpaceTess automatically chose four direct readers on this drive. Both SpaceTess backends reported 3,135,595 files and 457,745 directories in every round.
+
+| Tool | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| SpaceTess Windows layout enumeration | 8.658 | 8.259 | 8.509 | 8.509 |
+| SpaceTess direct MFT reader | 6.752 | 6.753 | 6.805 | 6.753 |
+| WizTree 4.34 (64-bit) | 8.273 | 8.259 | 8.266 | 8.266 |
 
 ## License
 

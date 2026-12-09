@@ -14,8 +14,12 @@ fn volume_counts_resident_nonresident_and_hard_linked_data() {
     let root = base.ancestors().last().unwrap();
     assert!(volume::supports_root(root).unwrap());
     let mut sequential = None;
-    for workers in [1, 4] {
-        let index = volume::scan_with_workers(root, workers).unwrap();
+    for (direct, workers) in [(false, 1), (false, 4), (true, 4)] {
+        let index = if direct {
+            volume::scan_mft(root, Some(workers)).unwrap()
+        } else {
+            volume::scan_with_workers(root, workers).unwrap()
+        };
         let (_, node) = index
             .directories
             .iter()
@@ -32,6 +36,93 @@ fn volume_counts_resident_nonresident_and_hard_linked_data() {
             sequential = Some(usage);
         }
     }
+}
+
+#[test]
+#[ignore = "creates sparse and compressed temporary files and reads the workspace NTFS volume"]
+fn direct_scan_matches_windows_for_sparse_and_compressed_streams() {
+    use std::{
+        io::{Seek, SeekFrom, Write},
+        os::windows::io::AsRawHandle,
+    };
+    use windows_sys::Win32::System::{
+        IO::DeviceIoControl,
+        Ioctl::{FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE},
+    };
+    let base = fs::canonicalize(env::current_dir().unwrap().join("target")).unwrap();
+    let fixture = tempfile::tempdir_in(&base).unwrap();
+    let path = fixture.path();
+    let mut sparse = fs::File::create(path.join("sparse")).unwrap();
+    let mut compressed = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path.join("compressed"))
+        .unwrap();
+    let format = 1u16;
+    let mut bytes = 0;
+    assert_ne!(
+        unsafe {
+            DeviceIoControl(
+                sparse.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_ne!(
+        unsafe {
+            DeviceIoControl(
+                compressed.as_raw_handle(),
+                FSCTL_SET_COMPRESSION,
+                (&format as *const u16).cast(),
+                2,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    sparse.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+    sparse.write_all(&[7; 33]).unwrap();
+    compressed.write_all(&vec![7; 1024 * 1024]).unwrap();
+    sparse.sync_all().unwrap();
+    compressed.sync_all().unwrap();
+    drop((sparse, compressed));
+    // Enough long names to require filename attributes in extension records.
+    let original = path.join("original");
+    fs::write(&original, [1; 33]).unwrap();
+    for index in 0..18 {
+        fs::hard_link(
+            &original,
+            path.join(format!("{}_{}", "alias".repeat(30), index)),
+        )
+        .unwrap();
+    }
+    let root = base.ancestors().last().unwrap();
+    let layout = volume::scan_with_workers(root, 4).unwrap();
+    let direct = volume::scan_mft(root, Some(4)).unwrap();
+    let usage = |index: &spacetess::scan::Index| {
+        index
+            .directories
+            .iter()
+            .enumerate()
+            .find(|(id, node)| node.name == path.file_name().unwrap() && index.path(*id) == path)
+            .unwrap()
+            .1
+            .usage
+    };
+    assert_eq!(usage(&layout), usage(&direct));
+    assert_eq!(usage(&direct).files, 3);
+    assert_eq!(usage(&direct).logical_bytes, 2 * 1024 * 1024 + 66);
 }
 
 #[test]

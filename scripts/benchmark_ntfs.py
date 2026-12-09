@@ -19,7 +19,8 @@ def measure(tool, exe, drive, work):
         args = [exe, drive, f"/export={output}", "/admin=1", "/exportfolders=1",
                 "/exportfiles=0", "/exportmaxdepth=1", "/exportmftrecno=1"]
     else:
-        args = [exe, "scan", drive + "\\", "--backend", "volume"]
+        backend = "volume" if tool == "baseline" else "auto"
+        args = [exe, "scan", drive + "\\", "--backend", backend]
     started = time.perf_counter()
     result = subprocess.run(args, stdout=subprocess.PIPE, check=True)
     elapsed = time.perf_counter() - started
@@ -39,10 +40,10 @@ def measure(tool, exe, drive, work):
                        allocated=int(root[2]))
     else:
         report = json.loads(result.stdout)
-        if report["backend"] != "ntfs-layout" or report["usage"]["errors"]:
+        if report["backend"] not in ("ntfs-layout", "ntfs-mft") or report["usage"]["errors"]:
             raise ValueError("Expected a successful NTFS volume scan")
         usage = report["usage"]
-        summary = dict(files=usage["files"], directories=report["directories"],
+        summary = dict(backend=report["backend"], files=usage["files"], directories=report["directories"],
                        logical=usage["logical_bytes"], allocated=usage["allocated_bytes"],
                        workers=report.get("workers", 1), scan_s=round(report["elapsed_ms"] / 1000, 3))
     return dict(tool=tool, wall_s=round(elapsed, 3), **summary)
